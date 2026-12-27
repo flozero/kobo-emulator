@@ -1,0 +1,74 @@
+#!/bin/sh
+# Drive the running emulator from a script or a terminal.
+#
+#   ./emuctl wait [QUIET [MAX]]                  until the screen has been still for QUIET ms (700), at most MAX ms (10000)
+#   ./emuctl screenshot [--clean] [FILE]         what the ink shows (default screen.png); --clean: what the app drew, sharp
+#   ./emuctl tap X Y
+#   ./emuctl swipe X1 Y1 X2 Y2 [MS]              300 ms by default
+#   ./emuctl press forward|back|power [MS]       a page button or the power button
+#   ./emuctl key forward|back down|up            hold or release a page button
+#   ./emuctl pen X1 Y1 X2 Y2 [MS] [P1 P2] [BUTTON]
+#   ./emuctl hover X Y MS
+#   ./emuctl click X Y BUTTON [N]
+#   ./emuctl wifi on|off
+#   ./emuctl battery 0..100
+#   ./emuctl charger on|pc|off
+#   ./emuctl headset on|off
+#   ./emuctl stop                                stop the app and the emulator
+#
+# Exit code: 0 done, 1 error, 2 the wait timed out, 3 the app has stopped.
+# Several emulators at once: give each one its own XDG_RUNTIME_DIR.
+set -e
+PIPE=${XDG_RUNTIME_DIR:-/tmp}/kobo-emu.ctl
+
+# Sends a command and waits for its answer (on a pipe of ours), at most $1 seconds.
+ask() {
+    limit=$1
+    shift
+    if ! [ -p "$PIPE" ]; then echo "no emulator running ($PIPE)" >&2; exit 1; fi
+    folder=$(mktemp -d)
+    trap 'rm -rf "$folder"' EXIT
+    mkfifo "$folder/answer"
+    exec 3<> "$folder/answer" # opened first: the answer may come at once
+    # timeout: writing to a pipe that nobody reads would block.
+    timeout 2 sh -c 'echo "$1" > "$2"' sh "@$folder/answer $*" "$PIPE" ||
+        { echo "no emulator running ($PIPE)" >&2; exit 1; }
+    answer=$(timeout "$limit" head -n 1 <&3) || answer="error the emulator does not answer"
+    case "$answer" in
+    ok*) answer=${answer#ok}; [ -z "$answer" ] || echo "${answer# }" ;;
+    *)
+        echo "${answer#* }" >&2
+        case "$answer" in timeout*) exit 2 ;; dead*) exit 3 ;; *) exit 1 ;; esac ;;
+    esac
+}
+
+command=${1:-}
+[ $# -gt 0 ] && shift
+case "$command" in
+wait)
+    most=${2:-10000}
+    # Just started: its pipe is on the way (an old pipe, that nobody reads, does not open).
+    i=0
+    until [ -p "$PIPE" ] && timeout 0.2 sh -c ': > "$1"' sh "$PIPE" || [ $i -ge 25 ]; do sleep 0.1; i=$((i + 1)); done
+    ask $((most / 1000 + 5)) wait "${1:-700}" "$most" ;;
+screenshot)
+    clean=
+    if [ "$1" = --clean ]; then clean=" clean"; shift; fi
+    out=${1:-screen.png}
+    ppm=$(mktemp --suffix=.ppm)
+    ask 10 "screenshot $ppm$clean"
+    case "$out" in
+    *.ppm) cp "$ppm" "$out" ;;
+    *) magick "$ppm" "$out" ;;
+    esac
+    rm -f "$ppm"
+    echo "$out" ;;
+swipe)
+    ask 10 swipe "$@"
+    sleep "$(awk "BEGIN { print (${5:-300} + 100) / 1000 }")" ;; # until the gesture is over
+tap | press | key | pen | hover | click | wifi | battery | charger | headset | stop)
+    ask 10 "$command" "$@" ;;
+*)
+    sed -n '2,/^set -e/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 1 ;;
+esac

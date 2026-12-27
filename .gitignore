@@ -1,0 +1,4 @@
+/kobo-emu
+/screen.png
+/rootfs/mnt/onboard/*
+!/rootfs/mnt/onboard/.garde

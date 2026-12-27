@@ -13,8 +13,12 @@
 // Chaque émulateur a son dossier, $XDG_RUNTIME_DIR/kobo-emu.PID/ : la copie de rootfs/, et tmp/, où vont les
 // /tmp/kobo-os-* de l'app. Deux émulateurs ne partagent donc rien ; le dossier est effacé à la fin.
 //
-// Usage : kobo-emu [--watch DOSSIER] [--scale 0.75] [--ideal] [-v] -- commande args...
+// Ce que devient l'encre : ink.c ; la vitesse de la Kobo : speed.c ; le son : sound.c.
+//
+// Usage : kobo-emu [--watch DOSSIER] [--scale 0.75] [--fast] [--mute] [--ideal] [-v] -- commande args...
 //   --watch : relance l'app à chaque sauvegarde dans DOSSIER ou ses sous-dossiers (la fenêtre reste ouverte)
+//   --fast  : l'app va à la vitesse du PC, pas à celle de la Kobo
+//   --mute  : pas de son
 //   --ideal : écran parfait (pas de lenteur, pas de ghosting, couleurs pures)
 //   -v      : affiche chaque appel intercepté
 
@@ -54,13 +58,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ink.h"
+#include "sound.h"
+#include "speed.h"
+
 // ---------------------------------------------------------------------------
 // La Libra Colour (valeurs tirées de KOReader, à vérifier sur la vraie liseuse)
 // ---------------------------------------------------------------------------
 
-#define W 1264
-#define H 1680
-#define STRIDE W                  // pixels par ligne
+#define STRIDE W                  // pixels par ligne (W, H : ink.h)
 #define FB_SIZE (STRIDE * H * 4)  // 32 bits par pixel
 #define PRODUCT "monza"           // nom de code de la Libra Colour
 #define PEN_PRESSURE_MAX 4095     // la pression du stylet (MPP) : 0..4095, comme la vraie dalle
@@ -87,20 +93,6 @@ struct hwtcon_update_marker_data {
 #define UPDATE_MODE_FULL                  1
 #define TEMPERATURE 29 // °C : celle des mesures de kobo-os
 
-enum waveform {
-    WF_INIT = 0,    // efface en blanc
-    WF_DU = 1,      // rapide, noir et blanc
-    WF_GC16 = 2,    // 16 gris, propre
-    WF_GL16 = 3,
-    WF_GLR16 = 4,
-    WF_A2 = 6,      // très rapide, noir et blanc
-    WF_GCK16 = 8,   // mode nuit
-    WF_GLKW16 = 9,  // mode nuit
-    WF_GCC16 = 10,  // couleur
-    WF_GLRC16 = 11, // couleur
-    WF_AUTO = 257,
-};
-
 // ---------------------------------------------------------------------------
 // État partagé
 // ---------------------------------------------------------------------------
@@ -112,8 +104,6 @@ static char self[PATH_MAX];   // notre exécutable
 static int fb_fd;          // la mémoire de /dev/fb0 (memfd)
 static uint32_t *fb;       // la même mémoire, vue par l'émulateur
 static uint32_t panel[W * H]; // ce que l'encre affiche vraiment
-// L'état de chaque pixel pour le driver (0 à 31 : le gris, 4 bits, fois deux), et celui d'avant (q_lock).
-static uint8_t state_now[W * H], state_before[W * H];
 
 static int touch_r, touch_w;     // tube du tactile : l'app lit, l'émulateur écrit
 static int buttons_r, buttons_w; // tube des boutons
@@ -127,12 +117,13 @@ static clockid_t touch_clock = CLOCK_REALTIME, buttons_clock = CLOCK_REALTIME; /
 
 // File des rafraîchissements demandés par l'app (thread superviseur -> fenêtre).
 #define QMAX 512
-// Une demande : la zone et le mode, plus une copie des pixels prise au moment de la demande
+// Une demande : la zone et le mode, plus le gris voulu de chaque point, pris au moment de la demande
 // (comme le driver de la Kobo : après l'ioctl, l'app peut déjà redessiner la zone).
 struct request {
     struct hwtcon_update_data u;
-    SDL_Rect area;    // zone copiée : la zone demandée, arrondie aux carrés de 2x2 de la couleur
-    uint32_t *pixels; // la copie (NULL si la zone est hors de l'écran)
+    int waveform;
+    struct ink_rect area;
+    uint8_t *greys; // 0 à 15 (NULL si la zone est hors de l'écran)
 };
 static struct request queue[QMAX];
 static int q_head, q_tail;
@@ -275,10 +266,13 @@ static void handle_open(int lfd, struct seccomp_notif *req) {
     // (tools/kobo-ctl s'en sert pour toucher et appuyer) : on donne alors l'autre bout du tube.
     int writing = (flags & O_ACCMODE) != O_RDONLY;
     int ours = !strcmp(path, "/dev/fb0") ? fb_fd
+             : !strcmp(path, "/dev/regal_waveform") ? ink_waveform_fd
+             : !strcmp(path, "/dev/regal_wb") ? ink_work_fd
              : !strcmp(path, "/dev/input/event1") ? (writing ? touch_w : touch_r)
              : !strcmp(path, "/dev/input/event0") ? (writing ? buttons_w : buttons_r)
              : -1;
-    if (ours >= 0 && ours != fb_fd && writing) flags = (flags & ~O_ACCMODE) | O_WRONLY;
+    int is_tube = ours >= 0 && (ours == touch_w || ours == buttons_w);
+    if (is_tube) flags = (flags & ~O_ACCMODE) | O_WRONLY;
     if (ours >= 0) {
         int fd = reopen(ours, flags);
         if (fd < 0) {
@@ -286,6 +280,7 @@ static void handle_open(int lfd, struct seccomp_notif *req) {
             return;
         }
         VLOG("open %s\n", path);
+        if (ours == fb_fd) speed_slow(req->pid); // une app, pas la compilation qui la précède
         reply_with_fd(lfd, req->id, fd, flags);
         close(fd);
         return;
@@ -353,6 +348,8 @@ static void handle_connect(int lfd, struct seccomp_notif *req) {
 // ioctl sur l'écran
 // ---------------------------------------------------------------------------
 
+static int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
 static void fill_var(struct fb_var_screeninfo *v) {
     memset(v, 0, sizeof *v);
     v->xres = v->xres_virtual = W;
@@ -376,21 +373,42 @@ static void fill_fix(struct fb_fix_screeninfo *f) {
     f->line_length = STRIDE * 4;
 }
 
-// Copie la zone demandée depuis /dev/fb0, au moment même de la demande.
+static int luma(uint32_t px) {
+    return ((px & 0xff) * 299 + ((px >> 8) & 0xff) * 587 + ((px >> 16) & 0xff) * 114) / 1000;
+}
+
+// Le tramage du driver vers 1 bit (flags & 0x1, dither_mode 0x30x) : après le traitement couleur, chaque point devient noir ou
+// blanc selon un seuil qui varie d'un point à l'autre. 0x301 : un motif ordonné (Bayer 4x4) ; sinon, un bruit qui imite la
+// diffusion d'erreur.
+static int dither_threshold(int mode, int x, int y) {
+    static const int bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    if (mode == 0x301) return bayer[y & 3][x & 3] * 16 + 8;
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (int)((h >> 24) & 0xff);
+}
+
+// Ce que le driver demande à l'encre : un gris par point, lu dans /dev/fb0 au moment même de la demande. Sauf avec CFA_SKIP, il
+// traite la couleur : chaque point prend la composante de son filtre, l'écart à la luminosité multiplié par 3 (mesuré).
 static struct request snapshot(const struct hwtcon_update_data *u) {
-    struct request rq = {.u = *u};
+    struct request rq = {.u = *u, .waveform = (u->flags & HWTCON_FLAG_FORCE_A2_OUTPUT) ? WF_A2 : (int)u->waveform_mode};
     if (u->left >= W || u->top >= H || u->width == 0 || u->height == 0) return rq;
-    uint32_t right = u->width > W - u->left ? W : u->left + u->width;
-    uint32_t bottom = u->height > H - u->top ? H : u->top + u->height;
-    int x0 = u->left & ~1u, y0 = u->top & ~1u;
-    int x1 = (right + 1) & ~1u, y1 = (bottom + 1) & ~1u;
-    if (x1 > W) x1 = W;
-    if (y1 > H) y1 = H;
-    rq.area = (SDL_Rect){x0, y0, x1 - x0, y1 - y0};
-    rq.pixels = malloc((size_t)rq.area.w * rq.area.h * 4);
-    if (!rq.pixels) return rq;
-    for (int y = 0; y < rq.area.h; y++)
-        memcpy(&rq.pixels[y * rq.area.w], &fb[(y0 + y) * STRIDE + x0], (size_t)rq.area.w * 4);
+    rq.area = (struct ink_rect){u->left, u->top, u->width > W - u->left ? W - u->left : u->width,
+                                u->height > H - u->top ? H - u->top : u->height};
+    rq.greys = malloc((size_t)rq.area.w * rq.area.h);
+    if (!rq.greys) return rq;
+    int colour = !(u->flags & HWTCON_FLAG_CFA_SKIP);
+    int dithered = (u->flags & 0x1) && (u->dither_mode & 0xf00) == 0x300;
+    uint8_t *grey = rq.greys;
+    for (int y = rq.area.y; y < rq.area.y + rq.area.h; y++) {
+        for (int x = rq.area.x; x < rq.area.x + rq.area.w; x++) {
+            uint32_t px = fb[y * STRIDE + x];
+            int v = luma(px);
+            if (colour) v = clamp255(v + 3 * ((int)(px >> (8 * filter_of(x, y)) & 0xff) - v));
+            if (dithered) v = v > dither_threshold(u->dither_mode, x, y) ? 255 : 0;
+            *grey++ = rq.waveform == WF_INIT ? 15 : v >> 4; // le driver garde les 4 bits du haut
+        }
+    }
     return rq;
 }
 
@@ -418,24 +436,6 @@ static void *wait_marker(void *data) {
     close(w->lfd);
     free(w);
     return NULL;
-}
-
-// Le tampon de travail du driver : 16 bits par pixel, l'écran couché (une ligne par x, de bas en haut).
-// Bits 11 à 15 : l'état voulu par la dernière demande ; 6 à 10 : celui d'avant (kobo-os, lib/screen.c).
-static int write_work_buffer(pid_t pid, uint64_t addr) {
-    size_t size = (size_t)W * H * sizeof(uint16_t);
-    uint16_t *work = malloc(size);
-    if (!work) return -1;
-    pthread_mutex_lock(&q_lock);
-    for (int x = 0; x < W; x++)
-        for (int y = 0; y < H; y++) {
-            int p = y * W + x;
-            work[x * H + (H - 1 - y)] = state_now[p] << 11 | state_before[p] << 6;
-        }
-    pthread_mutex_unlock(&q_lock);
-    int failed = mem_write(pid, addr, work, size);
-    free(work);
-    return failed;
 }
 
 static void handle_fb_ioctl(int lfd, struct seccomp_notif *req, unsigned long cmd, uint64_t arg) {
@@ -474,7 +474,7 @@ static void handle_fb_ioctl(int lfd, struct seccomp_notif *req, unsigned long cm
             queue[q_tail] = rq;
             q_tail = (q_tail + 1) % QMAX;
         } else {
-            free(rq.pixels);
+            free(rq.greys);
         }
         pthread_mutex_unlock(&q_lock);
         SDL_Event e = {.type = wake_event};
@@ -493,7 +493,7 @@ static void handle_fb_ioctl(int lfd, struct seccomp_notif *req, unsigned long cm
         if (pthread_create(&thread, NULL, wait_marker, w) == 0) pthread_detach(thread);
         else wait_marker(w);
     } else if (cmd == HWTCON_GET_WORK_BUFFER) {
-        reply_written(lfd, req->id, write_work_buffer(pid, arg), 0);
+        reply_written(lfd, req->id, mem_write(pid, arg, ink_work, (size_t)W * H * 2), 0);
     } else if (cmd == HWTCON_GET_TEMPERATURE) {
         int32_t celsius = TEMPERATURE;
         reply_written(lfd, req->id, mem_write(pid, arg, &celsius, sizeof celsius), 0);
@@ -940,111 +940,6 @@ static void pen_leave(void) {
 }
 
 // ---------------------------------------------------------------------------
-// L'encre : ce que la dalle affiche, avec ses défauts
-// ---------------------------------------------------------------------------
-//
-// Mesurés (voir waveform_info) : la durée d'un rafraîchissement selon le mode, et le ghosting, la part de
-// l'ancienne image qui reste après un rafraîchissement sans flash.
-// Estimées, à calibrer sur la vraie Kobo :
-//   - teinte du papier et de l'encre (ni blanc pur, ni noir pur) ;
-//   - couleurs Kaleido 3 : ternes, et deux fois moins fines que le noir et blanc.
-// L'option --ideal coupe tous ces défauts.
-
-static int ideal;
-
-struct waveform_info {
-    int ms;      // durée du rafraîchissement
-    float ghost; // part de l'ancienne image qui reste
-};
-
-// Les durées : mesurées sur la Libra Colour (tout l'écran, firmware 4.42) ; A2 et GLR16 d'après kobo-os
-// (lib/screen.h, lib/display.c), mesurées depuis.
-// Les traces : celles mesurées à la caméra par kobo-os (lib/display.c, au plus fort), en niveaux de gris sur 15 :
-// DU 0,4, GL16 0,3, GLR16 0,19. A2 : pas mesurée ; il en laisse plus que DU, ici le double.
-static struct waveform_info waveform_info(int waveform) {
-    switch (waveform) {
-    case WF_A2: return (struct waveform_info){120, 0.8f / 15};
-    case WF_DU: return (struct waveform_info){260, 0.4f / 15};
-    case WF_GL16: return (struct waveform_info){385, 0.3f / 15}; // pour du texte sur blanc
-    case WF_GLR16: return (struct waveform_info){530, 0.19f / 15}; // REAGL : moins de traces que GL16
-    case WF_GLKW16: return (struct waveform_info){390, 0.19f / 15};
-    case WF_GLRC16: return (struct waveform_info){690, 0.19f / 15};
-    // GC : chaque pixel qui change repasse par le noir et le blanc, le moins de traces (FBInk).
-    case WF_GCC16: return (struct waveform_info){670, 0.01f};
-    case WF_INIT: return (struct waveform_info){1000, 0};
-    default: return (struct waveform_info){477, 0.01f}; // GC16, GCK16, AUTO
-    }
-}
-
-static const int PAPER[3] = {228, 226, 218}; // le blanc : un gris clair, un peu chaud
-static const int INK[3] = {34, 34, 38};      // le noir : un gris très foncé
-#define SATURATION 0.55f                     // les couleurs Kaleido sont ternes
-#define GHOST_MAX 60                         // traces maximales, en niveaux de gris (sur 255)
-
-static uint8_t last_level[W * H]; // le gris visé au dernier rafraîchissement, par pixel
-static int16_t ghost[W * H];      // l'écart entre ce qui est affiché et la cible, par pixel
-static uint8_t raw[W * H];        // 1 : affiché sans traitement couleur (HWTCON_FLAG_CFA_SKIP)
-
-static int effective_waveform(const struct hwtcon_update_data *u) {
-    return (u->flags & HWTCON_FLAG_FORCE_A2_OUTPUT) ? WF_A2 : (int)u->waveform_mode;
-}
-
-static int is_color(int waveform) { return waveform == WF_GCC16 || waveform == WF_GLRC16; }
-
-// Un rafraîchissement complet flashe, sauf en mode rapide (DU, A2).
-static int flashes(const struct hwtcon_update_data *u) {
-    int waveform = effective_waveform(u);
-    return u->update_mode == UPDATE_MODE_FULL && waveform != WF_DU && waveform != WF_A2;
-}
-
-static int clip(const struct hwtcon_update_data *u, SDL_Rect *r) {
-    if (u->left >= W || u->top >= H) return 0;
-    r->x = u->left;
-    r->y = u->top;
-    r->w = u->width > (uint32_t)(W - r->x) ? W - r->x : (int)u->width;
-    r->h = u->height > (uint32_t)(H - r->y) ? H - r->y : (int)u->height;
-    return r->w > 0 && r->h > 0;
-}
-
-static int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
-static int luma(uint32_t px) {
-    return ((px & 0xff) * 299 + ((px >> 8) & 0xff) * 587 + ((px >> 16) & 0xff) * 114) / 1000;
-}
-static int levels16(int v) { return (v >> 4) * 17; } // le driver garde les 4 bits du haut
-
-// Devant chaque pixel de la dalle (Kaleido 3), un filtre rouge (0), vert (1) ou bleu (2), en diagonales
-// (mesuré, kobo-os lib/display_prepare.c).
-static int filter_of(int x, int y) { return (x + y + 1) % 3; }
-
-// La couleur que l'œil voit en (x, y) quand l'app a écrit elle-même dans chaque pixel la valeur de sa composante :
-// la moyenne de chaque composante sur 3x3 pixels, moins le motif des filtres. Un trait horizontal ou vertical noir
-// reste noir et net : chaque ligne et chaque colonne des 3x3 a une fois chaque filtre.
-// known : les pixels qui comptent. saturation : 1, la couleur entière.
-static void behind_filters(const uint8_t *value, const uint8_t *known, int x, int y, float saturation, int c[3]) {
-    int sum[3] = {0, 0, 0}, count[3] = {0, 0, 0}, v = value[y * W + x];
-    c[0] = c[1] = c[2] = v;
-    for (int yy = y ? y - 1 : 0; yy <= y + 1 && yy < H; yy++)
-        for (int xx = x ? x - 1 : 0; xx <= x + 1 && xx < W; xx++) {
-            if (!known[yy * W + xx]) continue;
-            int k = filter_of(xx, yy);
-            sum[k] += value[yy * W + xx];
-            count[k]++;
-        }
-    if (!count[0] || !count[1] || !count[2]) return;
-    float mean[3], grey = 0;
-    for (int i = 0; i < 3; i++) grey += (mean[i] = (float)sum[i] / count[i]) / 3;
-    for (int i = 0; i < 3; i++) c[i] = (int)(v - mean[filter_of(x, y)] + grey + saturation * (mean[i] - grey) + 0.5f);
-}
-
-// Une valeur de 0 (noir) à 255 (blanc) -> la couleur réelle de l'encre et du papier.
-static uint32_t tone(int r, int g, int b) {
-    int c[3] = {clamp255(r), clamp255(g), clamp255(b)};
-    if (!ideal)
-        for (int i = 0; i < 3; i++) c[i] = INK[i] + (PAPER[i] - INK[i]) * c[i] / 255;
-    return (uint32_t)(c[0] << 16 | c[1] << 8 | c[2]);
-}
-
-// ---------------------------------------------------------------------------
 // Le pilotage : un autre programme (emuctl) touche, appuie et capture l'écran
 // ---------------------------------------------------------------------------
 // Un tube nommé, $XDG_RUNTIME_DIR/kobo-emu.ctl, une commande par ligne :
@@ -1138,6 +1033,25 @@ __attribute__((format(printf, 2, 3))) static void answer(const char *fifo, const
     if (fd >= 0) close(fd);
 }
 
+// La couleur que l'œil voit en (x, y) quand l'app a écrit elle-même dans chaque pixel la valeur de sa composante :
+// la moyenne de chaque composante sur 3x3 pixels, plus le détail du pixel. Un trait horizontal ou vertical noir
+// reste noir et net : chaque ligne et chaque colonne des 3x3 a une fois chaque filtre.
+// known : les pixels qui comptent.
+static void behind_filters(const uint8_t *value, const uint8_t *known, int x, int y, int c[3]) {
+    int sum[3] = {0, 0, 0}, count[3] = {0, 0, 0}, v = value[y * W + x];
+    c[0] = c[1] = c[2] = v;
+    for (int yy = y ? y - 1 : 0; yy <= y + 1 && yy < H; yy++)
+        for (int xx = x ? x - 1 : 0; xx <= x + 1 && xx < W; xx++) {
+            if (!known[yy * W + xx]) continue;
+            int k = filter_of(xx, yy);
+            sum[k] += value[yy * W + xx];
+            count[k]++;
+        }
+    if (!count[0] || !count[1] || !count[2]) return;
+    int own = filter_of(x, y), detail = v - sum[own] / count[own];
+    for (int i = 0; i < 3; i++) c[i] = sum[i] / count[i] + detail;
+}
+
 // Ce que l'app a dessiné (/dev/fb0), sans l'encre : ni traces, ni papier gris. Un pixel gris est la valeur d'une
 // composante, vue à travers son filtre ; un pixel en couleur est pris tel quel.
 // La couleur des filtres, seulement là où il y a une image : autour, un pixel sur quatre est un vrai gris, ou un sur
@@ -1171,7 +1085,7 @@ static uint32_t *drawing(void) {
             int top = y > AROUND ? y - AROUND : 0, bottom = y + AROUND < H ? y + AROUND : H;
             int found = ABOVE(right, bottom) - ABOVE(left, bottom) - ABOVE(right, top) + ABOVE(left, top);
             if (!grey[y * W + x] || found * 4 < (right - left) * (bottom - top)) continue;
-            behind_filters(value, grey, x, y, 1, c);
+            behind_filters(value, grey, x, y, c);
             out[y * W + x] = clamp255(c[0]) << 16 | clamp255(c[1]) << 8 | clamp255(c[2]);
         }
 #undef ABOVE
@@ -1295,6 +1209,7 @@ static int state_command(const char *line) {
 
 #define CPU_SAMPLE_MS 100 // on regarde le temps de calcul de l'app à ce rythme…
 #define CPU_BUSY 2        // … et elle travaille à partir de 20 ms sur 100 (un livre audio en joue 1 ou 2)
+#define SLOW_BUSY 50      // ralentie : à partir de 50 ms de liseuse sur 100
 #define WAITS_MAX 16
 static struct {
     char fifo[PATH_MAX];
@@ -1320,11 +1235,12 @@ static void watch_cpu(Uint64 now) {
     if (now - sampled < CPU_SAMPLE_MS) return;
     struct process ours[OURS_MAX];
     int n = our_processes(ours, OURS_MAX);
-    long cpu = 0;
-    for (int k = 0; k < n; k++)
+    long cpu = 0, slow = speed_used(), busy = slow >= 0 ? SLOW_BUSY : CPU_BUSY;
+    for (int k = 0; k < n && slow < 0; k++)
         if (ours[k].group == app_pid) cpu += ours[k].cpu;
+    if (slow >= 0) cpu = slow;
     // Un relevé trop vieux ne dit rien ; un total qui baisse : un programme vient de finir.
-    if (now - sampled < 3 * CPU_SAMPLE_MS && (cpu < before || cpu - before >= CPU_BUSY)) last_activity = now;
+    if (now - sampled < 3 * CPU_SAMPLE_MS && (cpu < before || cpu - before >= busy)) last_activity = now;
     sampled = now;
     before = cpu;
 }
@@ -1494,110 +1410,6 @@ static void present(SDL_Renderer *renderer, SDL_Texture *texture) {
     SDL_RenderPresent(renderer);
 }
 
-static void fill_panel(SDL_Texture *texture, SDL_Rect r, int level) {
-    uint32_t c = tone(level, level, level);
-    for (int y = r.y; y < r.y + r.h; y++)
-        for (int x = r.x; x < r.x + r.w; x++) panel[y * W + x] = c;
-    SDL_UpdateTexture(texture, &r, &panel[r.y * W + r.x], W * 4);
-}
-
-// L'image finale d'un rafraîchissement : la copie des pixels, avec le mode, le ghosting et les couleurs.
-static uint32_t copied(const struct request *rq, int x, int y) {
-    return rq->pixels[(y - rq->area.y) * rq->area.w + (x - rq->area.x)];
-}
-
-// Le tramage du driver vers 1 bit (flags & 0x1, dither_mode 0x30x) : après le traitement couleur,
-// chaque composante devient noire ou blanche selon un seuil qui varie d'un pixel à l'autre.
-// La couleur reste, tramée. 0x301 : un motif ordonné (Bayer 4x4) ; sinon, un bruit qui imite
-// la diffusion d'erreur.
-static int dithers_to_1bit(const struct hwtcon_update_data *u) {
-    return (u->flags & 0x1) && (u->dither_mode & 0xf00) == 0x300;
-}
-static int dither_threshold(int mode, int x, int y) {
-    static const int bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-    if (mode == 0x301) return bayer[y & 3][x & 3] * 16 + 8;
-    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
-    h = (h ^ (h >> 13)) * 1274126177u;
-    return (int)((h >> 24) & 0xff);
-}
-
-static void show_update(SDL_Texture *texture, const struct request *rq) {
-    const struct hwtcon_update_data *u = &rq->u;
-    SDL_Rect r;
-    if (!rq->pixels || !clip(u, &r)) return;
-    int waveform = effective_waveform(u);
-    float ghosting = ideal || flashes(u) ? 0 : waveform_info(waveform).ghost;
-    int dithered = dithers_to_1bit(u), cfa = !(u->flags & HWTCON_FLAG_CFA_SKIP);
-
-    for (int y = r.y; y < r.y + r.h; y++) {
-        for (int x = r.x; x < r.x + r.w; x++) {
-            int p = y * W + x;
-            uint32_t px = copied(rq, x, y);
-            int l = luma(px);
-            int level = waveform == WF_INIT ? 255 : levels16(l); // 16 gris
-            int bits[3] = {0, 0, 0}; // tramé : chaque composante, noire ou blanche
-            if (dithered && waveform != WF_INIT) {
-                int t = dither_threshold(u->dither_mode, x, y);
-                for (int i = 0; i < 3; i++) bits[i] = (cfa ? (int)((px >> (8 * i)) & 0xff) : l) > t ? 255 : 0;
-                level = (bits[0] * 299 + bits[1] * 587 + bits[2] * 114) / 1000;
-            }
-            // Le driver note l'état voulu de chaque pixel, même d'un gris que DU et A2 ne bougent pas.
-            state_before[p] = state_now[p];
-            state_now[p] = 2 * (level >> 4);
-            // DU et A2 ne savent aller que vers le noir ou le blanc : un pixel dont la cible est
-            // un gris (ou une couleur) n'est pas touché, il garde ce qu'il affichait (FBInk).
-            // Tramé, chaque composante est déjà noire ou blanche.
-            if (!dithered && (waveform == WF_DU || waveform == WF_A2) && level != 0 && level != 255) continue;
-
-            // Ghosting : sans flash, le pixel n'atteint pas tout à fait sa cible,
-            // une part de ce qu'il affichait reste. Un pixel qui ne change pas n'est pas
-            // retouché : ses traces restent jusqu'au prochain flash.
-            if (ghosting == 0) {
-                ghost[p] = 0;
-            } else if (level != last_level[p]) {
-                int shown = last_level[p] + ghost[p];
-                int g = (int)(ghosting * (shown - level));
-                ghost[p] = g < -GHOST_MAX ? -GHOST_MAX : g > GHOST_MAX ? GHOST_MAX : g;
-            }
-            last_level[p] = level;
-            raw[p] = !cfa;
-            if (raw[p]) continue; // sa couleur dépend de ses voisins : plus bas
-
-            int c[3] = {level, level, level};
-            if (dithered && waveform != WF_INIT) {
-                float saturation = ideal ? 1.0f : SATURATION;
-                for (int i = 0; i < 3; i++) c[i] = level + (int)(saturation * (bits[i] - level));
-            } else if (is_color(waveform)) {
-                // Couleur : 16 niveaux par composante (4096 couleurs), ternes,
-                // et calculée sur des carrés de 2x2 pixels (150 ppi au lieu de 300).
-                float chroma[3] = {0, 0, 0};
-                int count = 0;
-                int bx = ideal ? x : x & ~1, by = ideal ? y : y & ~1, size = ideal ? 1 : 2;
-                for (int yy = by; yy < by + size && yy < rq->area.y + rq->area.h; yy++)
-                    for (int xx = bx; xx < bx + size && xx < rq->area.x + rq->area.w; xx++) {
-                        uint32_t q = copied(rq, xx, yy);
-                        int lq = luma(q);
-                        chroma[0] += levels16(q & 0xff) - lq;
-                        chroma[1] += levels16((q >> 8) & 0xff) - lq;
-                        chroma[2] += levels16((q >> 16) & 0xff) - lq;
-                        count++;
-                    }
-                float saturation = ideal ? 1.0f : SATURATION;
-                for (int i = 0; i < 3; i++) c[i] = level + (int)(saturation * chroma[i] / count);
-            }
-            panel[p] = tone(c[0] + ghost[p], c[1] + ghost[p], c[2] + ghost[p]);
-        }
-    }
-    for (int y = r.y; y < r.y + r.h; y++)
-        for (int x = r.x; x < r.x + r.w; x++) {
-            int p = y * W + x, c[3];
-            if (!raw[p]) continue;
-            behind_filters(last_level, raw, x, y, ideal ? 1.0f : SATURATION, c);
-            panel[p] = tone(c[0] + ghost[p], c[1] + ghost[p], c[2] + ghost[p]);
-        }
-    SDL_UpdateTexture(texture, &r, &panel[r.y * W + r.x], W * 4);
-}
-
 // ---------------------------------------------------------------------------
 // Les rafraîchissements en cours : ils prennent du temps, et deux zones qui
 // se chevauchent passent l'une après l'autre (les autres en parallèle).
@@ -1606,15 +1418,14 @@ static void show_update(SDL_Texture *texture, const struct request *rq) {
 #define PMAX 64
 struct pending {
     struct request rq;
-    Uint64 start, end;
-    int started, flash_white;
+    struct ink_update *ink; // NULL : pas commencé
+    Uint64 start;
 };
-static struct pending pend[PMAX]; // protégé par q_lock
+static struct pending pend[PMAX]; // changé par la fenêtre seule, sous q_lock
 static int npend;
 
-static int overlaps(const struct hwtcon_update_data *a, const struct hwtcon_update_data *b) {
-    return a->left < b->left + b->width && b->left < a->left + a->width &&
-           a->top < b->top + b->height && b->top < a->top + a->height;
+static int overlaps(const struct ink_rect *a, const struct ink_rect *b) {
+    return a->x < b->x + b->w && b->x < a->x + a->w && a->y < b->y + b->h && b->y < a->y + a->h;
 }
 
 // Une demande avec ce numéro est-elle encore en attente ou en cours ? (q_lock tenu)
@@ -1626,75 +1437,66 @@ static int marker_pending(uint32_t marker) {
     return 0;
 }
 
+// Montre une zone de l'encre, et le point autour : sa couleur dépend de ses voisins.
+static void show(SDL_Texture *texture, struct ink_rect r) {
+    ink_render(r, panel);
+    SDL_Rect all = {0, 0, W, H}, around = {r.x - 1, r.y - 1, r.w + 2, r.h + 2};
+    SDL_GetRectIntersection(&all, &around, &around);
+    SDL_UpdateTexture(texture, &around, &panel[around.y * W + around.x], W * 4);
+}
+
+// Oublie un rafraîchissement : qui l'attendait repart.
+static void forget(int i) {
+    pthread_mutex_lock(&q_lock);
+    ink_free(pend[i].ink);
+    memmove(&pend[i], &pend[i + 1], (npend - i - 1) * sizeof pend[0]);
+    npend--;
+    pthread_cond_broadcast(&q_done);
+    pthread_mutex_unlock(&q_lock);
+}
+
 // Fait avancer les rafraîchissements. Rend le délai en ms avant la prochaine étape (-1 : rien en cours).
 static int step_updates(SDL_Texture *texture, int *changed) {
-    Uint64 now = SDL_GetTicks();
-    int next = -1, finished = 0;
-    pthread_mutex_lock(&q_lock);
+    int finished = 0;
 
     // Les nouvelles demandes rejoignent la liste.
+    pthread_mutex_lock(&q_lock);
     while (q_head != q_tail && npend < PMAX) {
         pend[npend++] = (struct pending){.rq = queue[q_head]};
         q_head = (q_head + 1) % QMAX;
     }
+    pthread_mutex_unlock(&q_lock);
+    if (npend) last_activity = SDL_GetTicks();
 
     // Démarrer : seulement si aucune zone en cours, ou demandée avant, ne la chevauche.
     for (int i = 0; i < npend; i++) {
         struct pending *p = &pend[i];
-        if (p->started) continue;
+        if (p->ink) continue;
         int blocked = 0;
         for (int j = 0; j < npend && !blocked; j++)
-            if (j != i && (pend[j].started || j < i) && overlaps(&p->rq.u, &pend[j].rq.u)) blocked = 1;
+            if (j != i && (pend[j].ink || j < i) && overlaps(&p->rq.area, &pend[j].rq.area)) blocked = 1;
         if (blocked) continue;
-        p->started = 1;
-        p->start = now;
-        p->end = now + (ideal ? 0 : waveform_info(effective_waveform(&p->rq.u)).ms);
-        SDL_Rect r;
-        if (flashes(&p->rq.u) && clip(&p->rq.u, &r)) { // le flash commence en noir
-            fill_panel(texture, r, 0);
-            *changed = 1;
-        }
+        p->start = SDL_GetTicks();
+        if (p->rq.greys) p->ink = ink_start(p->rq.area, p->rq.greys, p->rq.waveform, p->rq.u.update_mode == UPDATE_MODE_FULL);
+        free(p->rq.greys);
+        p->rq.greys = NULL;
+        if (!p->ink) forget(i--), finished = 1; // hors de l'écran
     }
 
-    // Avancer : le flash passe au blanc à mi-chemin, l'image apparaît à la fin.
-    for (int i = 0; i < npend;) {
+    // Avancer.
+    for (int i = 0; i < npend; i++) {
         struct pending *p = &pend[i];
-        if (!p->started) {
-            i++;
-            continue;
-        }
-        Uint64 middle = p->start + (p->end - p->start) / 2;
-        SDL_Rect r;
-        if (flashes(&p->rq.u) && !p->flash_white && now >= middle && clip(&p->rq.u, &r)) {
-            fill_panel(texture, r, 255);
-            p->flash_white = 1;
+        if (!p->ink) continue;
+        int ms = (int)(SDL_GetTicks() - p->start);
+        if (ink_step(p->ink, ms)) {
+            show(texture, p->rq.area);
             *changed = 1;
         }
-        if (now >= p->end) {
-            show_update(texture, &p->rq);
-            free(p->rq.pixels);
-            *changed = 1;
-            finished = 1;
-            memmove(&pend[i], &pend[i + 1], (npend - i - 1) * sizeof pend[0]);
-            npend--;
-            continue;
-        }
-        Uint64 t = flashes(&p->rq.u) && !p->flash_white ? middle : p->end;
-        int wait = (int)(t - now);
-        if (next < 0 || wait < next) next = wait;
-        i++;
+        if (ms >= ink_duration(p->ink)) forget(i--), finished = 1;
     }
-
+    if (finished) last_activity = SDL_GetTicks();
     // Une zone vient de se libérer : celles qui l'attendaient peuvent démarrer tout de suite.
-    if (npend) last_activity = now;
-    if (finished) {
-        last_activity = now;
-        for (int i = 0; i < npend; i++)
-            if (!pend[i].started) next = 0;
-        pthread_cond_broadcast(&q_done);
-    }
-    pthread_mutex_unlock(&q_lock);
-    return next;
+    return !npend ? -1 : finished ? 0 : 10;
 }
 
 // Surveille un dossier et ses sous-dossiers, sauf les dossiers cachés et build/
@@ -1791,57 +1593,22 @@ static int make_rootfs(const char *original) {
     mkdir(path, 0700);
     write_state("bluetooth/paired", "%s", ""); // un casque déjà appairé : le Bluetooth allumé, il se connecte
     snprintf(path, sizeof path, "%s/bin/gst-launch-1.0", rootfs);
-    if (symlink(self, path) < 0) perror(path); // nous-mêmes : play_silently
+    if (symlink(self, path) < 0) perror(path); // nous-mêmes : sound_play
     update_battery();
     LOG("files: %s\n", rootfs);
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// La sortie audio : lancé sous le nom gst-launch-1.0, l'émulateur joue le rôle de celui de la Kobo
-// ---------------------------------------------------------------------------
-
-#define SOUND_DELAY_MS 400 // le son met ce temps à sortir (kobo-os, player.c)
-
-// Avale le son de l'entrée (s16le) à la vitesse réelle, sans rien jouer. Finit avec lui, ou quand le casque part.
-static int play_silently(int argc, char **argv) {
-    int hz = 44100, channels = 2;
-    for (int i = 1; i < argc; i++) {
-        sscanf(argv[i], "sample-rate=%d", &hz);
-        sscanf(argv[i], "num-channels=%d", &channels);
-    }
-    const char *dir = getenv("KOBO_EMU_DIR");
-    char connected[PATH_MAX];
-    snprintf(connected, sizeof connected, "%s/bluetooth/connected", dir ? dir : "");
-    if (hz <= 0 || channels <= 0) return 1;
-    long per_second = (long)hz * channels * 2, played = 0;
-    static char sound[65536];
-    size_t piece = per_second / 50 < (long)sizeof sound ? per_second / 50 : (long)sizeof sound; // 20 ms
-    struct timespec start, now;
-    usleep(SOUND_DELAY_MS * 1000);
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    ssize_t n;
-    while ((n = read(0, sound, piece)) > 0) {
-        if (access(connected, F_OK) != 0) return 1;
-        played += n;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long due = played * 1000 / per_second; // l'heure où ce morceau finit de jouer
-        long spent = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (due > spent) usleep((due - spent) * 1000);
-        else if (spent - due > 100) start = now, played = 0; // l'app n'a rien envoyé un moment : on repart d'ici
-    }
-    return 0;
-}
-
 static void usage(void) {
-    fprintf(stderr, "usage: kobo-emu [--watch FOLDER] [--scale 0.75] [--ideal] [-v] -- command args...\n");
+    fprintf(stderr, "usage: kobo-emu [--watch FOLDER] [--scale 0.75] [--fast] [--mute] [--ideal] [-v] -- command args...\n");
     exit(2);
 }
 
 int main(int argc, char **argv) {
-    if (!strcmp(basename(argv[0]), "gst-launch-1.0")) return play_silently(argc, argv);
+    if (!strcmp(basename(argv[0]), "gst-launch-1.0")) return sound_play(argc, argv);
     const char *watch_dir = NULL;
     float scale = 0.75f;
+    int fast = 0, mute = 0, ideal = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--")) { i++; break; }
@@ -1849,6 +1616,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atof(argv[++i]);
         else if (!strcmp(argv[i], "-v")) verbose = 1;
         else if (!strcmp(argv[i], "--ideal")) ideal = 1;
+        else if (!strcmp(argv[i], "--fast")) fast = 1;
+        else if (!strcmp(argv[i], "--mute")) mute = 1;
         else usage();
     }
     if (i >= argc) usage();
@@ -1871,7 +1640,15 @@ int main(int argc, char **argv) {
     setenv("PATH", path_env, 1);
     setenv("PRODUCT", PRODUCT, 1);
     setenv("KOBO_EMU_DIR", rootfs, 1);
+    // Sans fenêtre, pas de son non plus : c'est un essai.
+    const char *video = getenv("SDL_VIDEODRIVER");
+    if (mute || (video && !strcmp(video, "dummy") && !getenv("SDL_AUDIODRIVER"))) setenv("KOBO_EMU_MUTE", "1", 1);
     prctl(PR_SET_CHILD_SUBREAPER, 1); // ce que l'app laisse derrière elle reste à nous : on l'arrêtera
+
+    // La vitesse : avant de créer le moindre fil.
+    double times = fast ? 0 : speed_init();
+    if (times > 0) LOG("speed: this PC is %.0f times faster than the reader, apps are slowed down (--fast: full speed)\n", times);
+    else if (!fast) LOG("speed: cannot slow the apps down (no systemd user session?), they run at full speed\n");
 
     // L'écran : une mémoire partagée, blanche au départ.
     fb_fd = memfd_create("kobo-fb0", MFD_CLOEXEC);
@@ -1879,10 +1656,12 @@ int main(int argc, char **argv) {
     fb = mmap(NULL, FB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
     if (fb == MAP_FAILED) return 1;
     for (int p = 0; p < STRIDE * H; p++) fb[p] = 0xffffffff;
-    for (int p = 0; p < W * H; p++) panel[p] = tone(255, 255, 255);
-    memset(last_level, 255, sizeof last_level);
-    memset(state_now, 30, sizeof state_now); // blanc
-    memset(state_before, 30, sizeof state_before);
+    char waveform[PATH_MAX + 32];
+    snprintf(waveform, sizeof waveform, "%s/data/init_bin/wf_lut.gz", rootfs);
+    int real = ink_init(waveform, ideal);
+    if (real < 0) return 1;
+    if (!ideal) LOG("ink: %s\n", real ? "the sequences of a real reader (wf_lut.gz)" : "built-in sequences (no rootfs/data/init_bin/wf_lut.gz)");
+    ink_render((struct ink_rect){0, 0, W, H}, panel);
 
     // Le tactile et les boutons : deux tubes.
     int t[2], b[2];

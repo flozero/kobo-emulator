@@ -2,3 +2,5 @@
 /screen.png
 /rootfs/mnt/onboard/*
 !/rootfs/mnt/onboard/.garde
+# La forme d'onde de ta liseuse : à Kobo, pas à nous.
+/rootfs/data/
